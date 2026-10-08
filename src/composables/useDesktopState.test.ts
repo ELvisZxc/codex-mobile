@@ -1512,6 +1512,155 @@ describe('per-thread reasoning effort preference', () => {
 
     expect(state.selectedReasoningEffort.value).toBe('medium')
   })
+  it('preserves saved efforts for threads on unloaded pages', async () => {
+    installTestWindow({
+      'codex-web-local.selected-reasoning-effort-by-context.v1': JSON.stringify({
+        'thread-reasoning-a': 'high', 'thread-reasoning-b': 'low',
+      }),
+    })
+    setupModelPreferenceMocks()
+    gatewayMocks.getThreadGroupsPage.mockResolvedValue({
+      groups: [{ projectName: 'Project', threads: [thread('thread-reasoning-a', '/tmp/project')] }],
+      nextCursor: 'second-page',
+    })
+    const state = useDesktopState()
+    state.primeSelectedThread('thread-reasoning-a')
+    await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+    expect(JSON.parse(window.localStorage.getItem('codex-web-local.selected-reasoning-effort-by-context.v1') ?? '{}')['thread-reasoning-b']).toBe('low')
+  })
+
+  it('preserves other tab preferences when saving a context', () => {
+    installTestWindow()
+    const tabA = useDesktopState()
+    const tabB = useDesktopState()
+    tabA.primeSelectedThread('thread-reasoning-a')
+    tabB.primeSelectedThread('thread-reasoning-b')
+    tabA.setSelectedReasoningEffort('high')
+    tabB.setSelectedReasoningEffort('low')
+    expect(JSON.parse(window.localStorage.getItem('codex-web-local.selected-reasoning-effort-by-context.v1') ?? '{}')).toEqual({
+      'thread-reasoning-a': 'high', 'thread-reasoning-b': 'low',
+    })
+  })
+
+  it('binds a new composer manual effort to the created thread', async () => {
+    installTestWindow()
+    setupModelPreferenceMocks()
+    gatewayMocks.startThread.mockResolvedValue({ threadId: 'thread-created', model: 'gpt-5.5', modelProvider: 'openai' })
+    gatewayMocks.startThreadTurn.mockResolvedValue('turn-created')
+    const state = useDesktopState()
+    state.primeSelectedThread('')
+    state.setSelectedReasoningEffort('high')
+    await state.sendMessageToNewThread('first request', '/tmp/project')
+    expect(gatewayMocks.startThreadTurn.mock.calls[0]?.[4]).toBe('high')
+    state.primeSelectedThread('')
+    state.setSelectedReasoningEffort('low')
+    await state.selectThread('thread-created')
+    expect(state.selectedReasoningEffort.value).toBe('high')
+    const recreated = useDesktopState()
+    recreated.primeSelectedThread('thread-created')
+    await recreated.selectThread('thread-created')
+    expect(recreated.selectedReasoningEffort.value).toBe('high')
+  })
+
+  it('uses the global effort for a new thread without persisting it as manual', async () => {
+    installTestWindow()
+    setupModelPreferenceMocks()
+    gatewayMocks.getCurrentModelConfig.mockResolvedValue({
+      model: 'gpt-5.5', providerId: '', reasoningEffort: 'high', speedMode: 'standard',
+    })
+    gatewayMocks.startThread.mockResolvedValue({ threadId: 'thread-created', model: 'gpt-5.5', modelProvider: 'openai' })
+    gatewayMocks.startThreadTurn.mockResolvedValue('turn-created')
+    const state = useDesktopState()
+    state.primeSelectedThread('thread-reasoning-a')
+    await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+    expect(state.selectedReasoningEffort.value).toBe('high')
+    state.primeSelectedThread('')
+    await state.refreshAll({ includeSelectedThreadMessages: false, awaitAncillaryRefreshes: true })
+    expect(state.selectedReasoningEffort.value).toBe('high')
+    await state.sendMessageToNewThread('first request', '/tmp/project')
+    expect(gatewayMocks.startThreadTurn.mock.calls[0]?.[4]).toBe('high')
+    const saved = JSON.parse(window.localStorage.getItem('codex-web-local.selected-reasoning-effort-by-context.v1') ?? '{}')
+    expect(saved).not.toHaveProperty('thread-created')
+    gatewayMocks.getCurrentModelConfig.mockResolvedValue({
+      model: 'gpt-5.5', providerId: '', reasoningEffort: 'low', speedMode: 'standard',
+    })
+    await state.selectThread('thread-created')
+    expect(state.selectedReasoningEffort.value).toBe('low')
+  })
+
+
+  it('clears only the current context across tabs', () => {
+    installTestWindow()
+    const tabA = useDesktopState()
+    const tabB = useDesktopState()
+    tabA.primeSelectedThread('thread-reasoning-a')
+    tabB.primeSelectedThread('thread-reasoning-b')
+    tabA.setSelectedReasoningEffort('high')
+    tabB.setSelectedReasoningEffort('low')
+    tabA.setSelectedReasoningEffort('')
+    expect(JSON.parse(window.localStorage.getItem('codex-web-local.selected-reasoning-effort-by-context.v1') ?? '{}')).toEqual({
+      'thread-reasoning-b': 'low',
+    })
+  })
+
+  it.each([true, false])('clears a saved effort only after a successful archive: %s', async (succeeds) => {
+    installTestWindow({
+      'codex-web-local.selected-reasoning-effort-by-context.v1': JSON.stringify({
+        'thread-reasoning-a': 'high', 'thread-reasoning-b': 'low',
+      }),
+    })
+    setupModelPreferenceMocks()
+    if (succeeds) gatewayMocks.archiveThread.mockResolvedValue(undefined)
+    else gatewayMocks.archiveThread.mockRejectedValue(new Error('Archive failed'))
+    const state = useDesktopState()
+    state.primeSelectedThread('thread-reasoning-b')
+    await state.archiveThreadById('thread-reasoning-a')
+    const saved = JSON.parse(window.localStorage.getItem('codex-web-local.selected-reasoning-effort-by-context.v1') ?? '{}')
+    expect(saved['thread-reasoning-b']).toBe('low')
+    if (succeeds) expect(saved).not.toHaveProperty('thread-reasoning-a')
+    else expect(saved['thread-reasoning-a']).toBe('high')
+  })
+
+  it('keeps in-memory efforts when browser storage is unavailable', () => {
+    installTestWindow()
+    const state = useDesktopState()
+    window.localStorage.getItem = vi.fn(() => { throw new Error('Storage unavailable') })
+    window.localStorage.setItem = vi.fn(() => { throw new Error('Storage unavailable') })
+    state.primeSelectedThread('thread-reasoning-a', { persist: false })
+    expect(() => state.setSelectedReasoningEffort('high')).not.toThrow()
+    state.primeSelectedThread('thread-reasoning-b', { persist: false })
+    state.setSelectedReasoningEffort('low')
+    state.primeSelectedThread('thread-reasoning-a', { persist: false })
+    expect(state.selectedReasoningEffort.value).toBe('high')
+  })
+
+  it('restores another tab latest effort when reentering a thread', () => {
+    installTestWindow()
+    const tabA = useDesktopState()
+    const tabB = useDesktopState()
+    tabA.primeSelectedThread('thread-reasoning-a')
+    tabB.primeSelectedThread('thread-reasoning-a')
+    tabA.setSelectedReasoningEffort('high')
+    tabB.setSelectedReasoningEffort('low')
+    tabA.primeSelectedThread('thread-reasoning-b')
+    tabA.primeSelectedThread('thread-reasoning-a')
+    expect(tabA.selectedReasoningEffort.value).toBe('low')
+  })
+
+  it('persists manual efforts without additional RPCs', () => {
+    installTestWindow()
+    const state = useDesktopState()
+    state.primeSelectedThread('thread-reasoning-a')
+    vi.mocked(window.localStorage.setItem).mockClear()
+    for (let index = 0; index < 100; index += 1) {
+      state.setSelectedReasoningEffort(index % 2 === 0 ? 'high' : 'low')
+    }
+    expect(window.localStorage.setItem).toHaveBeenCalledTimes(100)
+    expect(gatewayMocks.getCurrentModelConfig).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThread).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThreadTurn).not.toHaveBeenCalled()
+  })
+
 })
 
 describe('realtime reconnect recovery', () => {
