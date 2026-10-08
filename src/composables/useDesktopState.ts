@@ -349,8 +349,11 @@ function normalizeStoredReasoningEffort(value: unknown): ReasoningEffort | '' {
     : ''
 }
 
-function loadSelectedReasoningEffortMap(): Record<string, ReasoningEffort> {
-  if (typeof window === 'undefined') return createStringKeyedRecord<ReasoningEffort>()
+// loadSelectedReasoningEffortMap 读取最新手动值，存储不可访问时保留页面内存。
+function loadSelectedReasoningEffortMap(
+  fallbackState: Record<string, ReasoningEffort> = createStringKeyedRecord<ReasoningEffort>(),
+): Record<string, ReasoningEffort> {
+  if (typeof window === 'undefined') return fallbackState
 
   try {
     const raw = window.localStorage.getItem(SELECTED_REASONING_EFFORT_BY_CONTEXT_STORAGE_KEY)
@@ -368,7 +371,7 @@ function loadSelectedReasoningEffortMap(): Record<string, ReasoningEffort> {
     }
     return next
   } catch {
-    return createStringKeyedRecord<ReasoningEffort>()
+    return fallbackState
   }
 }
 
@@ -394,16 +397,24 @@ function writeSelectedReasoningEffortForContext(
   return next
 }
 
-function saveSelectedReasoningEffortMap(state: Record<string, ReasoningEffort>): void {
-  if (typeof window === 'undefined') return
+// saveSelectedReasoningEffortForContext 只更新一个上下文，避免旧页面覆盖其他标签页的记录。
+function saveSelectedReasoningEffortForContext(
+  state: Record<string, ReasoningEffort>,
+  threadId: string,
+  effort: ReasoningEffort | '',
+): Record<string, ReasoningEffort> {
+  const next = writeSelectedReasoningEffortForContext(loadSelectedReasoningEffortMap(state), threadId, effort)
+  if (typeof window === 'undefined') return next
   try {
-    if (Object.keys(state).length === 0) {
+    if (Object.keys(next).length === 0) {
       window.localStorage.removeItem(SELECTED_REASONING_EFFORT_BY_CONTEXT_STORAGE_KEY)
     } else {
-      window.localStorage.setItem(SELECTED_REASONING_EFFORT_BY_CONTEXT_STORAGE_KEY, JSON.stringify(state))
+      window.localStorage.setItem(SELECTED_REASONING_EFFORT_BY_CONTEXT_STORAGE_KEY, JSON.stringify(next))
     }
+    return next
   } catch {
-    // Keep in-memory reasoning effort selection working when storage is unavailable.
+    // 浏览器存储不可用时，当前页面仍保留已选值，不影响继续使用。
+    return writeSelectedReasoningEffortForContext(state, threadId, effort)
   }
 }
 
@@ -1563,8 +1574,9 @@ export function useDesktopState() {
     readSelectedCollaborationMode(selectedCollaborationModeByContext.value, selectedThreadId.value),
   )
   const selectedModelId = ref(readSelectedModel(selectedModelIdByContext.value, selectedThreadId.value))
+  const defaultReasoningEffort = ref<ReasoningEffort>('medium')
   const selectedReasoningEffort = ref<ReasoningEffort | ''>(
-    readSelectedReasoningEffort(selectedReasoningEffortByContext.value, selectedThreadId.value) || 'medium',
+    readSelectedReasoningEffort(selectedReasoningEffortByContext.value, selectedThreadId.value) || defaultReasoningEffort.value,
   )
   const selectedSpeedMode = ref<SpeedMode>('standard')
   const activeProviderId = ref('')
@@ -1796,6 +1808,7 @@ export function useDesktopState() {
     return availableModelIds.value[0] ?? ''
   }
 
+  // setSelectedThreadId 切换线程，并从最新手动值或全局默认恢复当前设置。
   function setSelectedThreadId(nextThreadId: string, options: { persist?: boolean } = {}): void {
     if (selectedThreadId.value === nextThreadId) return
     selectedThreadId.value = nextThreadId
@@ -1807,8 +1820,9 @@ export function useDesktopState() {
       selectedCollaborationModeByContext.value,
       nextThreadId,
     )
+    selectedReasoningEffortByContext.value = loadSelectedReasoningEffortMap(selectedReasoningEffortByContext.value)
     selectedReasoningEffort.value =
-      readSelectedReasoningEffort(selectedReasoningEffortByContext.value, nextThreadId) || 'medium'
+      readSelectedReasoningEffort(selectedReasoningEffortByContext.value, nextThreadId) || defaultReasoningEffort.value
     activeReasoningItemId = ''
     shouldAutoScrollOnNextAgentEvent = false
   }
@@ -2050,17 +2064,18 @@ export function useDesktopState() {
     }
   }
 
+  // setSelectedReasoningEffort 保存当前上下文的手动值，清空时恢复默认选择。
   function setSelectedReasoningEffort(effort: ReasoningEffort | ''): void {
     if (effort && !REASONING_EFFORT_OPTIONS.includes(effort)) {
       return
     }
-    selectedReasoningEffort.value = effort
-    selectedReasoningEffortByContext.value = writeSelectedReasoningEffortForContext(
+    selectedReasoningEffortByContext.value = saveSelectedReasoningEffortForContext(
       selectedReasoningEffortByContext.value,
       selectedThreadId.value,
       effort,
     )
-    saveSelectedReasoningEffortMap(selectedReasoningEffortByContext.value)
+    selectedReasoningEffort.value =
+      readSelectedReasoningEffort(selectedReasoningEffortByContext.value, selectedThreadId.value) || defaultReasoningEffort.value
   }
 
   async function updateSelectedSpeedMode(mode: SpeedMode): Promise<void> {
@@ -2108,10 +2123,13 @@ export function useDesktopState() {
     return [`Mode: ${modeLabel}`, `Model: ${modelLabel}`, `Thinking: ${effortLabel}`, `Speed: ${speedLabel}`]
   }
 
+  // refreshModelPreferences 刷新模型和全局默认，但不覆盖上下文的手动选择。
   async function refreshModelPreferences(options?: { providerChanged?: boolean; includeProviderModels?: boolean }): Promise<void> {
     codexCliMissingError.value = ''
     try {
       const currentConfig = await getCurrentModelConfig()
+      const configuredEffort = normalizeStoredReasoningEffort(currentConfig.reasoningEffort)
+      if (configuredEffort) defaultReasoningEffort.value = configuredEffort
       const normalizedConfiguredModelId = currentConfig.model.trim()
       const normalizedProviderId = normalizeProviderContextId(currentConfig.providerId)
       activeProviderId.value = normalizedProviderId
@@ -2174,18 +2192,9 @@ export function useDesktopState() {
         saveSelectedModelMap(selectedModelIdByContext.value)
       }
 
-      const savedReasoningEffort = readSelectedReasoningEffort(
-        selectedReasoningEffortByContext.value,
-        selectedThreadId.value,
-      )
-      if (savedReasoningEffort) {
-        selectedReasoningEffort.value = savedReasoningEffort
-      } else if (
-        currentConfig.reasoningEffort &&
-        REASONING_EFFORT_OPTIONS.includes(currentConfig.reasoningEffort)
-      ) {
-        selectedReasoningEffort.value = currentConfig.reasoningEffort
-      }
+      selectedReasoningEffortByContext.value = loadSelectedReasoningEffortMap(selectedReasoningEffortByContext.value)
+      selectedReasoningEffort.value =
+        readSelectedReasoningEffort(selectedReasoningEffortByContext.value, selectedThreadId.value) || defaultReasoningEffort.value
       selectedSpeedMode.value = currentConfig.speedMode
     } catch (unknownError) {
       if (isCodexCliMissingError(unknownError)) {
@@ -2356,6 +2365,7 @@ export function useDesktopState() {
     applyThreadFlags()
   }
 
+  // pruneThreadScopedState 清理可见线程状态；手动 effort 仅在明确归档成功后清理。
   function pruneThreadScopedState(flatThreads: UiThread[]): void {
     const activeThreadIds = new Set(flatThreads.map((thread) => thread.id))
     const currentThreadId = selectedThreadId.value.trim()
@@ -2379,16 +2389,6 @@ export function useDesktopState() {
         selectedThreadId.value,
       )
       saveSelectedCollaborationModeMap(nextSelectedCollaborationModeMap)
-    }
-    const nextSelectedReasoningEffortMap = pruneThreadContextStateMap(
-      selectedReasoningEffortByContext.value,
-      activeThreadIds,
-    )
-    if (nextSelectedReasoningEffortMap !== selectedReasoningEffortByContext.value) {
-      selectedReasoningEffortByContext.value = nextSelectedReasoningEffortMap
-      selectedReasoningEffort.value =
-        readSelectedReasoningEffort(nextSelectedReasoningEffortMap, selectedThreadId.value) || 'medium'
-      saveSelectedReasoningEffortMap(nextSelectedReasoningEffortMap)
     }
     const nextReadState = pruneThreadStateMap(readStateByThreadId.value, activeThreadIds)
     if (nextReadState !== readStateByThreadId.value) {
@@ -4855,6 +4855,7 @@ export function useDesktopState() {
     }
   }
 
+  // archiveThreadById 归档线程，成功后仅清理该线程的手动 effort。
   async function archiveThreadById(threadId: string) {
     const wasSelectedThread = selectedThreadId.value === threadId
     const nextSelectedThreadId = wasSelectedThread
@@ -4870,6 +4871,11 @@ export function useDesktopState() {
 
     try {
       await archiveThread(threadId)
+      selectedReasoningEffortByContext.value = saveSelectedReasoningEffortForContext(
+        selectedReasoningEffortByContext.value,
+        threadId,
+        '',
+      )
       removeArchivedThreadFromLoadedLists(threadId)
       await loadThreads()
 
@@ -5142,6 +5148,7 @@ export function useDesktopState() {
     }
   }
 
+  // sendMessageToNewThread 创建新线程，并将创建前的手动 effort 固定到真实线程 ID。
   async function sendMessageToNewThread(
     text: string,
     cwd: string,
@@ -5155,6 +5162,10 @@ export function useDesktopState() {
     const targetCwd = cwd.trim()
     const selectedModel = readModelIdForThread(NEW_THREAD_COLLABORATION_MODE_CONTEXT).trim()
     const selectedMode = selectedCollaborationMode.value
+    const manualReasoningEffort = readSelectedReasoningEffort(
+      loadSelectedReasoningEffortMap(selectedReasoningEffortByContext.value),
+      NEW_THREAD_COLLABORATION_MODE_CONTEXT,
+    )
     if (!nextText && imageUrls.length === 0 && fileAttachments.length === 0) return ''
 
     isSendingMessage.value = true
@@ -5181,6 +5192,13 @@ export function useDesktopState() {
         }
       }
       if (!threadId) return ''
+      if (manualReasoningEffort) {
+        selectedReasoningEffortByContext.value = saveSelectedReasoningEffortForContext(
+          selectedReasoningEffortByContext.value,
+          threadId,
+          manualReasoningEffort,
+        )
+      }
 
       insertOptimisticThread(threadId, targetCwd, nextText || '[Image]')
       appendOptimisticUserMessage(threadId, nextText, imageUrls, skills, fileAttachments)
