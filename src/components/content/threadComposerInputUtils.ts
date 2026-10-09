@@ -178,3 +178,29 @@ export function parseComposerInputHistory(raw: string | null): string[] {
     return []
   }
 }
+
+export type ComposerSubmitKeyState = {
+  key: string
+  ctrlKey: boolean
+  metaKey: boolean
+  shiftKey: boolean
+  altKey: boolean
+  isComposing: boolean
+  repeat: boolean
+  keyCode?: number
+  sendWithEnter: boolean
+  isTurnInProgress: boolean
+  inProgressMode: 'steer' | 'queue'
+}
+
+/** resolveComposerSubmitMode 解析本次按键的发送模式，不修改默认或当前 Queue/Steer 设置。 */
+export function resolveComposerSubmitMode(state: ComposerSubmitKeyState): 'steer' | 'queue' | null {
+  if (
+    state.key !== 'Enter' || state.isComposing || state.keyCode === 229 || state.repeat
+    || state.shiftKey || state.altKey
+  ) return null
+
+  if (state.ctrlKey && !state.metaKey) return 'steer'
+  if (!state.sendWithEnter && !state.metaKey) return null
+  return state.isTurnInProgress ? state.inProgressMode : 'steer'
+}

@@ -444,6 +444,7 @@ import {
   moveSlashCommandHighlight,
   navigateComposerInputHistory,
   parseComposerInputHistory,
+  resolveComposerSubmitMode,
   resolveSlashCommandTrigger,
   shouldNavigateComposerInputHistory,
   type SlashCommandDefinition,
@@ -1641,7 +1642,29 @@ function onInputChange(): void {
   resetComposerInputHistoryNavigation()
 }
 
+/** onInputKeydown 处理候选、历史和发送按键，Ctrl+Enter 仅覆盖本次发送模式。 */
 function onInputKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Enter' && (event.isComposing || event.keyCode === 229 || event.repeat)) return
+
+  const submitMode = resolveComposerSubmitMode({
+    key: event.key,
+    ctrlKey: event.ctrlKey,
+    metaKey: event.metaKey,
+    shiftKey: event.shiftKey,
+    altKey: event.altKey,
+    isComposing: event.isComposing,
+    repeat: event.repeat,
+    keyCode: event.keyCode,
+    sendWithEnter: props.sendWithEnter !== false,
+    isTurnInProgress: props.isTurnInProgress === true,
+    inProgressMode: activeInProgressMode.value,
+  })
+  if (event.ctrlKey && !event.metaKey && submitMode === 'steer') {
+    event.preventDefault()
+    onSubmit('steer')
+    return
+  }
+
   if (isFileMentionOpen.value) {
     if (event.key === 'Escape') {
       event.preventDefault()
@@ -1757,12 +1780,9 @@ function onInputKeydown(event: KeyboardEvent): void {
     }
   }
 
-  const shouldSend = props.sendWithEnter !== false
-    ? event.key === 'Enter' && !event.shiftKey
-    : event.key === 'Enter' && (event.metaKey || event.ctrlKey)
-  if (shouldSend) {
+  if (submitMode) {
     event.preventDefault()
-    onSubmit(props.isTurnInProgress ? activeInProgressMode.value : 'steer')
+    onSubmit(submitMode)
     return
   }
 }
