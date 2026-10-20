@@ -1863,3 +1863,76 @@ describe('image user message reconciliation', () => {
     expect(state.messages.value[0]?.messageType).toBe('userMessage.optimistic')
   })
 })
+
+
+describe('automatic issue-aware thread titles', () => {
+  // 只清空本组涉及的桩，并使用真实新建对话处理器验证后台命名。
+  beforeEach(() => {
+    installTestWindow()
+    gatewayMocks.generateThreadTitle.mockReset().mockResolvedValue('MR !351 · 审查验收改动')
+    gatewayMocks.renameThread.mockReset().mockResolvedValue(undefined)
+    gatewayMocks.persistThreadTitle.mockReset().mockResolvedValue(undefined)
+    gatewayMocks.startThread.mockReset().mockResolvedValue({threadId:'title-new',model:'custom/model',modelProvider:'fasthub'})
+    gatewayMocks.startThreadTurn.mockReset().mockResolvedValue('turn-new')
+    gatewayMocks.getThreadGroupsPage.mockResolvedValue({groups:[{projectName:'Project',threads:[thread('old-thread','/tmp/project')]}],nextCursor:null})
+    gatewayMocks.getPendingServerRequests.mockResolvedValue([])
+    gatewayMocks.getAvailableCollaborationModes.mockResolvedValue([{value:'default',label:'Default'}])
+    gatewayMocks.getSkillsList.mockResolvedValue([])
+    gatewayMocks.getAccountRateLimits.mockResolvedValue(null)
+    gatewayMocks.getCurrentModelConfig.mockResolvedValue({model:'custom/model',providerId:'fasthub',reasoningEffort:'none',speedMode:'standard'})
+    gatewayMocks.getAvailableModelIds.mockResolvedValue(['custom/model'])
+    gatewayMocks.getThreadDetail.mockResolvedValue({messages:[],inProgress:false,activeTurnId:'',hasMoreOlder:false,turnIndexByTurnId:{}})
+  })
+  // 异步流程只有有限 Promise 接续，不靠真实时间或短 Sleep 等待。
+  async function settleTitleTasks():Promise<void> {
+    for(let i=0;i<16;i++)await Promise.resolve()
+  }
+  it('sends the complete first question and actual model/provider, then persists a native name',async()=>{
+    const state=useDesktopState();const question='背景'.repeat(200)+' MR !351 审查验收改动'
+    await state.sendMessageToNewThread(question,'/tmp/project');await settleTitleTasks()
+    expect(gatewayMocks.generateThreadTitle).toHaveBeenCalledWith(question,'/tmp/project',{threadId:'title-new',model:'custom/model',modelProvider:'fasthub'})
+    expect(gatewayMocks.renameThread).toHaveBeenCalledWith('title-new','MR !351 · 审查验收改动')
+    expect(gatewayMocks.persistThreadTitle).toHaveBeenCalledWith('title-new','MR !351 · 审查验收改动')
+  })
+  it('does not await title generation or append the summary as another user turn',async()=>{
+    let finishTitle!:(s:string)=>void;let finishTurn!:(s:string)=>void
+    gatewayMocks.generateThreadTitle.mockImplementation(()=>new Promise<string>((resolve)=>{finishTitle=resolve}))
+    gatewayMocks.startThreadTurn.mockImplementation(()=>new Promise<string>((resolve)=>{finishTurn=resolve}))
+    const state=useDesktopState()
+    expect(await state.sendMessageToNewThread('MR !351 审查验收改动','/tmp/project')).toBe('title-new')
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.renameThread).not.toHaveBeenCalled()
+    finishTitle('MR !351 · 审查验收改动');await settleTitleTasks()
+    expect(gatewayMocks.renameThread).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    finishTurn('turn-new');await settleTitleTasks()
+  })
+  it('never overwrites a manual rename with a delayed generated title',async()=>{
+    let finishTitle!:(s:string)=>void
+    gatewayMocks.generateThreadTitle.mockImplementation(()=>new Promise<string>((resolve)=>{finishTitle=resolve}))
+    const state=useDesktopState();await state.sendMessageToNewThread('MR !351 审查验收改动','/tmp/project')
+    await state.renameThreadById('title-new','我的人工标题')
+    finishTitle('MR !351 · 审查验收改动');await settleTitleTasks()
+    expect(gatewayMocks.renameThread.mock.calls).toEqual([['title-new','我的人工标题']])
+    expect(gatewayMocks.persistThreadTitle.mock.calls).toEqual([['title-new','我的人工标题']])
+  })
+  it('does not mark an automatic name persisted when the native rename fails',async()=>{
+    gatewayMocks.renameThread.mockRejectedValue(new Error('Native name write failed'))
+    const state=useDesktopState();await state.sendMessageToNewThread('MR !351 审查验收改动','/tmp/project');await settleTitleTasks()
+    expect(gatewayMocks.persistThreadTitle).not.toHaveBeenCalled()
+    expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+  })
+  it('keeps normal sending functional when summary generation fails',async()=>{
+    gatewayMocks.generateThreadTitle.mockRejectedValue(new Error('Summary unavailable'))
+    const state=useDesktopState();expect(await state.sendMessageToNewThread('MR !351 审查验收改动','/tmp/project')).toBe('title-new')
+    await settleTitleTasks();expect(gatewayMocks.startThreadTurn).toHaveBeenCalledTimes(1)
+    expect(gatewayMocks.renameThread).not.toHaveBeenCalled();expect(gatewayMocks.persistThreadTitle).not.toHaveBeenCalled()
+  })
+  it('loads persisted names on refresh without generating titles for historical conversations',async()=>{
+    gatewayMocks.getThreadTitleCache.mockResolvedValue({titles:{'old-thread':'Issue #123 · 已保存的标题'},order:['old-thread']})
+    const state=useDesktopState();state.primeSelectedThread('old-thread')
+    await state.refreshAll({includeSelectedThreadMessages:false,awaitAncillaryRefreshes:true})
+    expect(state.selectedThread.value?.title).toBe('Issue #123 · 已保存的标题')
+    expect(gatewayMocks.generateThreadTitle).not.toHaveBeenCalled();expect(gatewayMocks.renameThread).not.toHaveBeenCalled()
+  })
+})
