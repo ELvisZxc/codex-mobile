@@ -13,6 +13,7 @@ import { once } from 'node:events'
 import { writeFile } from 'node:fs/promises'
 import { handleAccountRoutes } from './accountRoutes.js'
 import { buildAppServerArgs } from './appServerRuntimeConfig.js'
+import { createThreadTitleGenerator, parseThreadTitleRequest, runEphemeralTitleSummary } from './threadTitle.js'
 import { callRpcWithRateLimitDecodeRecovery } from './rateLimitDecodeRecovery.js'
 import { handleReviewRoutes } from './reviewGit.js'
 import { handleSkillsRoutes, initializeSkillsSyncOnStartup } from './skillsRoutes.js'
@@ -7448,8 +7449,13 @@ async function buildThreadSearchIndex(appServer: AppServerProcess): Promise<Thre
   return { docsById }
 }
 
+// createCodexBridgeMiddleware 提供 UI 桥接接口，并将新对话标题摘要与正常会话隔离。
 export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   const { appServer, terminalManager, methodCatalog, telegramBridge, backendQueueProcessor } = getSharedBridgeState()
+  // 摘要 worker 独立于正常聊天，复用提供商配置且不广播临时事件。
+  const titleGenerator = createThreadTitleGenerator((request) => runEphemeralTitleSummary(
+    request, new AppServerProcess(), { cwd: tmpdir() },
+  ))
   let threadSearchIndex: ThreadSearchIndex | null = null
   let threadSearchIndexPromise: Promise<ThreadSearchIndex> | null = null
 
@@ -7942,10 +7948,16 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 	          return
 	        }
 
-	        if (body.method === 'generate-thread-title') {
-	          setJson(res, 200, { result: { title: '' } })
-	          return
-	        }
+        if (body.method === 'generate-thread-title') {
+          const request = parseThreadTitleRequest(body.params)
+          if (!request) { setJson(res, 200, { result: { title: '' } }); return }
+          // session_index 中的首句临时名不能阻止摘要，只看显式保存的标题。
+          const existing = (await readThreadTitleCache()).titles[request.threadId]
+          const generated = existing || await titleGenerator.generate(request)
+          const current = (await readThreadTitleCache()).titles[request.threadId]
+          setJson(res, 200, { result: { title: current || generated } })
+          return
+        }
 
 	        if (body.method === 'account/rateLimits/read' && !(await hasUsableCodexAuth())) {
 	          setJson(res, 200, { result: null })

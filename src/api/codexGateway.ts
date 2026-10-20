@@ -3493,9 +3493,14 @@ export async function persistFirstLaunchPluginsCardPreference(dismissed: boolean
   }
 }
 
-export async function generateThreadTitle(prompt: string, cwd: string | null): Promise<string> {
+// generateThreadTitle 转发完整首问和创建时的模型身份，失败不影响正常发送。
+export async function generateThreadTitle(
+  prompt: string,
+  cwd: string | null,
+  context: { threadId?: string; model?: string; modelProvider?: string } = {},
+): Promise<string> {
   try {
-    const result = await callRpc<{ title?: string }>('generate-thread-title', { prompt, cwd })
+    const result = await callRpc<{ title?: string }>('generate-thread-title', { prompt, cwd, ...context })
     return result.title?.trim() ?? ''
   } catch {
     return ''

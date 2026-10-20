@@ -115,6 +115,7 @@ codex-web-local/
 | Feature | Description |
 |---|---|
 | Thread management | List, create, archive, select threads; resume inactive threads on demand |
+| Thread naming | New chats use Issue/MR/PR references plus a first-question summary; native persisted names and manual overrides |
 | Chat conversation | Send messages, view full conversation history with user/assistant/system roles |
 | Real-time streaming | SSE-based live updates for agent messages, reasoning text, and turn lifecycle |
 | Model selection | Dropdown to choose from available models (`model/list` RPC) |
@@ -140,7 +141,6 @@ Based on the app-server protocol (`documentation/APP_SERVER_DOCUMENTATION.md`), 
 |---|---|
 | Thread forking | `thread/fork` |
 | Thread rollback | `thread/rollback` |
-| Thread naming | `thread/name/set` |
 | Thread unarchiving | `thread/unarchive` |
 | Context compaction | `thread/compact/start` |
 | Code review | `review/start` |

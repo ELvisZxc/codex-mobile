@@ -1525,6 +1525,7 @@ export function filterGroupsByWorkspaceRoots(
 }
 
 // useDesktopState 管理对话、线程状态及可跨页面刷新的活动计时信息。
+// useDesktopState 维护桌面对话状态，并协调发送、实时刷新与新对话自动命名。
 export function useDesktopState() {
   const projectGroups = ref<UiProjectGroup[]>([])
   const sourceGroups = ref<UiProjectGroup[]>([])
@@ -1607,6 +1608,9 @@ export function useDesktopState() {
   const threadModelProviderByThreadId = ref<Record<string, string>>({})
 
   const threadTitleById = ref<Record<string, string>>({})
+  // 只为正在命名的对话记录修订号，手动改名立即使迟到结果失效。
+  const pendingTitleRevisionById = new Map<string, number>()
+  const nativeTitleWriteById = new Map<string, Promise<void>>()
 
   const installedSkills = ref<SkillInfo[]>([])
   const accountRateLimitSnapshots = ref<UiRateLimitSnapshot[]>([])
@@ -3902,6 +3906,7 @@ export function useDesktopState() {
     return false
   }
 
+  // applyRealtimeUpdates 处理实时事件；相同名称不重复触发缓存写入。
   function applyRealtimeUpdates(notification: RpcNotification): void {
     if (handleServerRequestNotification(notification)) {
       return
@@ -3915,7 +3920,7 @@ export function useDesktopState() {
       const params = asRecord(notification.params)
       const threadId = readString(params?.threadId)
       const threadName = readString(params?.threadName)
-      if (threadId && threadName) {
+      if (threadId && threadName && threadTitleById.value[threadId] !== threadName) {
         threadTitleById.value = { ...threadTitleById.value, [threadId]: threadName }
         applyThreadFlags()
         void persistThreadTitle(threadId, threadName)
@@ -4278,19 +4283,43 @@ export function useDesktopState() {
     }
   }
 
+  // writeThreadTitleInOrder 串行同一对话的名称写入，保证稍后的手动命名最后生效。
+  function writeThreadTitleInOrder(threadId: string, title: string): Promise<void> {
+    const previous = nativeTitleWriteById.get(threadId) ?? Promise.resolve()
+    const write = previous.catch(() => undefined).then(() => renameThread(threadId, title))
+    nativeTitleWriteById.set(threadId, write)
+    // clearWrite 只清理当前队尾，失败不能阻塞后续手动写入。
+    const clearWrite = () => { if (nativeTitleWriteById.get(threadId) === write) nativeTitleWriteById.delete(threadId) }
+    void write.then(clearWrite, clearWrite)
+    return write
+  }
+
+  // requestThreadTitleGeneration 异步生成新对话正式名，始终让手动命名优先。
   async function requestThreadTitleGeneration(threadId: string, prompt: string, cwd: string | null): Promise<void> {
-    if (threadTitleById.value[threadId]) return
+    if (pendingTitleRevisionById.has(threadId)) return
     const trimmed = prompt.trim()
     if (!trimmed) return
-    const truncated = trimmed.length > 300 ? trimmed.slice(0, 300) : trimmed
+    // isTemporaryTitle 区分刷新带回的首句临时名和真正的自定义名称。
+    const isTemporaryTitle = (value: string | undefined) => !value || value === 'Untitled thread' || trimmed.startsWith(value.trim())
+    if (!isTemporaryTitle(threadTitleById.value[threadId])) return
+    pendingTitleRevisionById.set(threadId, 0)
     try {
-      const title = await generateThreadTitle(truncated, cwd)
-      if (!title || threadTitleById.value[threadId]) return
+      const title = await generateThreadTitle(trimmed, cwd, {
+        threadId, model: readModelIdForThread(threadId), modelProvider: readProviderIdForThread(threadId),
+      })
+      if (!title || !isTemporaryTitle(threadTitleById.value[threadId]) || pendingTitleRevisionById.get(threadId) !== 0) return
+      await writeThreadTitleInOrder(threadId, title)
+      if (pendingTitleRevisionById.get(threadId) !== 0) return
+      const current = threadTitleById.value[threadId]
+      if (current && current !== title && !isTemporaryTitle(current)) return
+      if (current === title) return
       threadTitleById.value = { ...threadTitleById.value, [threadId]: title }
       applyThreadFlags()
-      void persistThreadTitle(threadId, title)
+      await persistThreadTitle(threadId, title)
     } catch {
-      // Title generation is best-effort.
+      // 摘要或持久化失败仅保留原临时标题，不改变正常发送结果。
+    } finally {
+      pendingTitleRevisionById.delete(threadId)
     }
   }
 
@@ -4887,12 +4916,17 @@ export function useDesktopState() {
     }
   }
 
+  // renameThreadById 在原生写入前使该对话的自动命名结果失效。
   async function renameThreadById(threadId: string, threadName: string) {
     const normalizedName = threadName.trim()
     if (!threadId || !normalizedName) return
+    if (pendingTitleRevisionById.has(threadId)) {
+      pendingTitleRevisionById.set(threadId, (pendingTitleRevisionById.get(threadId) ?? 0) + 1)
+    }
 
     try {
-      await renameThread(threadId, normalizedName)
+      await writeThreadTitleInOrder(threadId, normalizedName)
+      if (threadTitleById.value[threadId] === normalizedName) return
       threadTitleById.value = { ...threadTitleById.value, [threadId]: normalizedName }
       applyThreadFlags()
       void persistThreadTitle(threadId, normalizedName)
