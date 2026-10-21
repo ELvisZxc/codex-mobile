@@ -25,3 +25,4 @@ Return to the [manual test index](../../tests.md).
 | [Sidebar scroll position survives collapse](sidebar-scroll-position-survives-collapse.md) |
 | [Toolbar new thread keeps active project](toolbar-new-thread-keeps-active-project.md) |
 | [Feature: Issue/MR first-question summary titles](issue-mr-thread-titles.md) |
+| [Feature: Handoff chats inherit task titles](handoff-thread-titles.md) |

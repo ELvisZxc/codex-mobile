@@ -115,7 +115,7 @@ codex-web-local/
 | Feature | Description |
 |---|---|
 | Thread management | List, create, archive, select threads; resume inactive threads on demand |
-| Thread naming | New chats use Issue/MR/PR references plus a first-question summary; native persisted names and manual overrides |
+| Thread naming | New chats use Issue/MR/PR references plus a first-question summary, or inherit the current task from an explicitly referenced handoff thread; native persisted names and manual overrides |
 | Chat conversation | Send messages, view full conversation history with user/assistant/system roles |
 | Real-time streaming | SSE-based live updates for agent messages, reasoning text, and turn lifecycle |
 | Model selection | Dropdown to choose from available models (`model/list` RPC) |

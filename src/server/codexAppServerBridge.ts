@@ -7455,7 +7455,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
   // 摘要 worker 独立于正常聊天，复用提供商配置且不广播临时事件。
   const titleGenerator = createThreadTitleGenerator((request) => runEphemeralTitleSummary(
     request, new AppServerProcess(), { cwd: tmpdir() },
-  ))
+  ), {
+    // 接手命名只读用户明确引用的来源，不创建、恢复或修改该来源会话。
+    readThread: (threadId) => callRpcWithArchiveRecovery(appServer, 'thread/read', { threadId, includeTurns: true }),
+  })
   let threadSearchIndex: ThreadSearchIndex | null = null
   let threadSearchIndexPromise: Promise<ThreadSearchIndex> | null = null
 
