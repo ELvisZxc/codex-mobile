@@ -28,10 +28,9 @@ type ThreadTitleGeneratorOptions = {
 
 type HandoffTitleContext = { prompt: string; referenceText: string }
 
-// extractHandoffThreadId 只识别明确接手意图下唯一的 UUID 来源，不跟随任意网址。
+// extractHandoffThreadId 提取唯一合法线程引用，兼容无前导斜杠且不依赖接手关键词。
 function extractHandoffThreadId(prompt: string): string {
-  if (!/(?:接手|接管|继承|继续|\btake\s*over\b|\bhandoff\b|\bcontinue\b)/iu.test(prompt)) return ''
-  const ids = new Set(Array.from(prompt.matchAll(/\/(?:thread|threads)\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![0-9a-z-])/giu), (match) => match[1]!.toLowerCase()))
+  const ids = new Set(Array.from(prompt.matchAll(/(?<![0-9a-z_-])threads?\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![0-9a-z-])/giu), (match) => match[1]!.toLowerCase()))
   return ids.size === 1 ? ids.values().next().value! : ''
 }
 

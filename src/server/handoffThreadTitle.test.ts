@@ -24,6 +24,13 @@ afterEach(() => vi.useRealTimers())
 describe('handoff title contracts', () => {
   it.each([
     '接手/thread/' + sourceId + '，继续任务',
+    '接手thread/' + sourceId + '，继续任务',
+    'thread/' + sourceId,
+    'threads/' + sourceId,
+    '/threads/' + sourceId,
+    'THREAD/' + sourceId.toUpperCase(),
+    '请检查 /thread/' + sourceId + ' 的链接格式',
+    'codex://threads/' + sourceId,
     '接手 codex://threads/' + sourceId + '，继续工作',
     '继承 https://codex.example/#/thread/' + sourceId + ' 的任务',
     'Take over /thread/' + sourceId + ' and continue the task',
@@ -35,14 +42,34 @@ describe('handoff title contracts', () => {
     expect(f.summarize.mock.calls[0]![0].prompt).toContain('当前任务已提交 MR !411')
   })
   it.each([
-    '请检查 /thread/' + sourceId + ' 的链接格式',
+    '请检查 thread 的作用',
+    '接手 mythread/' + sourceId,
+    '接手 other-threads/' + sourceId,
+    '接手thread/' + sourceId + 'bad',
     '接手 /thread/not-a-real-thread，继续工作',
+    'thread/' + sourceId + ' 和 threads/' + otherId,
     '接手/thread/' + sourceId + ' 和 /thread/' + otherId + '，继续任务',
-  ])('does not read history for non-handoff or ambiguous input: %s', async (prompt) => {
+  ])('does not read history for invalid or ambiguous input: %s', async (prompt) => {
     const f = generatorFixture()
     expect(await f.generator.generate({ ...request, prompt })).toBe('模型切换时同步上下文窗口')
     expect(f.readThread).not.toHaveBeenCalled()
     expect(f.summarize).toHaveBeenCalledWith({ ...request, prompt })
+  })
+  it.each([
+    { id: '01a15d6c-a9eb-7fc3-97a3-643ebbb5d6af', reference: 'MR !410', task: '客户端凭据自动续期与 helper 超时验证' },
+    { id: '01a15d28-0177-79a2-946c-c973906a1206', reference: 'MR !411', task: '模型切换时同步上下文窗口' },
+  ])('inherits the actual bare-thread handoff task for $reference', async ({ id, reference, task }) => {
+    const readThread = vi.fn().mockResolvedValue({ thread: {
+      id, name: reference + ' · ' + task,
+      turns: [{ id: 'source-turn', status: 'completed', items: [{ type: 'agentMessage', text: '继续验证当前功能。' }] }],
+    } })
+    const summarize = vi.fn().mockResolvedValue(task)
+    const f = generatorFixture(readThread, summarize)
+    const prompt = '接手thread/' + id + '，继续任务。注意：本线程必须遵守以下 SSE 断流规避规则，适用于所有后续轮次。'
+    expect(await f.generator.generate({ ...request, prompt })).toBe(reference + ' · ' + task)
+    expect(readThread).toHaveBeenCalledExactlyOnceWith(id)
+    expect(summarize.mock.calls[0]![0].prompt).toContain('Source task title: ' + reference)
+    expect(summarize.mock.calls[0]![0].prompt).not.toContain('SSE 断流规避规则')
   })
   it('does not read itself and accepts duplicated references to the same source', async () => {
     const f = generatorFixture()
