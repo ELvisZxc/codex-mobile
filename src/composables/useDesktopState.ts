@@ -1590,6 +1590,7 @@ export function useDesktopState() {
   const loadedVersionByThreadId = ref<Record<string, string>>({})
   const loadedMessagesByThreadId = ref<Record<string, boolean>>({})
   const hasMoreOlderMessagesByThreadId = ref<Record<string, boolean>>({})
+  const olderCursorByThreadId = ref<Record<string, string | null>>({})
   const loadingOlderMessagesByThreadId = ref<Record<string, boolean>>({})
   const resumedThreadById = ref<Record<string, boolean>>({})
   const turnIndexByTurnIdByThreadId = ref<Record<string, Record<string, number>>>({})
@@ -1765,13 +1766,19 @@ export function useDesktopState() {
     return threadId ? loadingOlderMessagesByThreadId.value[threadId] === true : false
   })
 
-  function getFirstPersistedTurnId(threadId: string): string {
-    const persisted = persistedMessagesByThreadId.value[threadId] ?? []
-    for (const message of persisted) {
-      const turnId = message.turnId?.trim() ?? ''
-      if (turnId) return turnId
+  function getLoadedStartTurnIndex(threadId: string): number {
+    let minTurnIndex = Number.POSITIVE_INFINITY
+    for (const message of persistedMessagesByThreadId.value[threadId] ?? []) {
+      if (typeof message.turnIndex === 'number' && Number.isFinite(message.turnIndex)) {
+        minTurnIndex = Math.min(minTurnIndex, message.turnIndex)
+      }
     }
-    return ''
+    if (Number.isFinite(minTurnIndex)) return Math.max(0, Math.floor(minTurnIndex))
+
+    for (const turnIndex of Object.values(turnIndexByTurnIdByThreadId.value[threadId] ?? {})) {
+      if (Number.isFinite(turnIndex)) minTurnIndex = Math.min(minTurnIndex, turnIndex)
+    }
+    return Number.isFinite(minTurnIndex) ? Math.max(0, Math.floor(minTurnIndex)) : 0
   }
 
   function readModelIdForThread(threadId: string): string {
@@ -2402,6 +2409,7 @@ export function useDesktopState() {
     }
     loadedMessagesByThreadId.value = pruneThreadStateMap(loadedMessagesByThreadId.value, activeThreadIds)
     loadedVersionByThreadId.value = pruneThreadStateMap(loadedVersionByThreadId.value, activeThreadIds)
+    olderCursorByThreadId.value = pruneThreadStateMap(olderCursorByThreadId.value, activeThreadIds)
     resumedThreadById.value = pruneThreadStateMap(resumedThreadById.value, activeThreadIds)
     turnIndexByTurnIdByThreadId.value = pruneThreadStateMap(turnIndexByTurnIdByThreadId.value, activeThreadIds)
     persistedMessagesByThreadId.value = pruneThreadStateMap(persistedMessagesByThreadId.value, activeThreadIds)
@@ -4622,17 +4630,47 @@ export function useDesktopState() {
         }
       }
 
-      const { messages: nextMessages, inProgress, activeTurnId, turnIndexByTurnId } = detail
-      hasMoreOlderMessagesByThreadId.value = {
-        ...hasMoreOlderMessagesByThreadId.value,
-        [threadId]: detail.hasMoreOlder === true,
+      const {
+        messages: nextMessages,
+        inProgress,
+        activeTurnId,
+        turnIndexByTurnId,
+        hasMoreOlder,
+        nextCursor,
+      } = detail
+      const previousPersisted = persistedMessagesByThreadId.value[threadId] ?? []
+      const previousTurnIndexLookup = turnIndexByTurnIdByThreadId.value[threadId] ?? {}
+      const previousStartTurnIndex = getLoadedStartTurnIndex(threadId)
+      const incomingTurnIndices = Object.values(turnIndexByTurnId)
+        .filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+      const incomingStartTurnIndex = incomingTurnIndices.length > 0
+        ? Math.min(...incomingTurnIndices)
+        : 0
+      const hasLoadedOlderPages = previousPersisted.length > 0
+        && previousStartTurnIndex < incomingStartTurnIndex
+      const resolvedNextCursor = nextCursor ?? null
+      if (!hasLoadedOlderPages || olderCursorByThreadId.value[threadId] === undefined) {
+        hasMoreOlderMessagesByThreadId.value = {
+          ...hasMoreOlderMessagesByThreadId.value,
+          [threadId]: hasMoreOlder === true && resolvedNextCursor !== null,
+        }
+        olderCursorByThreadId.value = {
+          ...olderCursorByThreadId.value,
+          [threadId]: resolvedNextCursor,
+        }
       }
       markThreadMessagesPersisted(threadId, nextMessages)
-      replaceTurnIndexLookupForThread(threadId, turnIndexByTurnId)
+      replaceTurnIndexLookupForThread(
+        threadId,
+        hasLoadedOlderPages
+          ? { ...previousTurnIndexLookup, ...turnIndexByTurnId }
+          : turnIndexByTurnId,
+      )
       rebindLiveFileChangeTurnIndices(threadId)
-      const previousPersisted = persistedMessagesByThreadId.value[threadId] ?? []
       const mergedMessages = mergeMessages(previousPersisted, nextMessages, {
-        preserveMissing: options.silent === true || hasOptimisticUserMessages(previousPersisted),
+        preserveMissing: options.silent === true
+          || hasOptimisticUserMessages(previousPersisted)
+          || hasLoadedOlderPages,
       })
       setPersistedMessagesForThread(threadId, mergedMessages)
 
@@ -4720,11 +4758,15 @@ export function useDesktopState() {
     if (loadingOlderMessagesByThreadId.value[threadId] === true) return
     if (hasMoreOlderMessagesByThreadId.value[threadId] !== true) return
 
-    const beforeTurnId = getFirstPersistedTurnId(threadId)
-    if (!beforeTurnId) {
+    const cursor = olderCursorByThreadId.value[threadId]?.trim() ?? ''
+    if (!cursor) {
       hasMoreOlderMessagesByThreadId.value = {
         ...hasMoreOlderMessagesByThreadId.value,
         [threadId]: false,
+      }
+      olderCursorByThreadId.value = {
+        ...olderCursorByThreadId.value,
+        [threadId]: null,
       }
       return
     }
@@ -4735,7 +4777,8 @@ export function useDesktopState() {
     }
 
     try {
-      const page = await getOlderThreadMessages(threadId, beforeTurnId)
+      const beforeStartTurnIndex = getLoadedStartTurnIndex(threadId)
+      const page = await getOlderThreadMessages(threadId, cursor, beforeStartTurnIndex)
       const previousPersisted = persistedMessagesByThreadId.value[threadId] ?? []
       const mergedMessages = mergeMessages(page.messages, previousPersisted, { preserveMissing: true })
       setPersistedMessagesForThread(threadId, mergedMessages)
@@ -4744,9 +4787,14 @@ export function useDesktopState() {
         ...page.turnIndexByTurnId,
       })
       rebindLiveFileChangeTurnIndices(threadId)
+      const nextCursor = page.nextCursor ?? null
+      olderCursorByThreadId.value = {
+        ...olderCursorByThreadId.value,
+        [threadId]: nextCursor,
+      }
       hasMoreOlderMessagesByThreadId.value = {
         ...hasMoreOlderMessagesByThreadId.value,
-        [threadId]: page.hasMoreOlder,
+        [threadId]: page.hasMoreOlder && nextCursor !== null,
       }
     } catch (loadError) {
       error.value = loadError instanceof Error ? loadError.message : 'Failed to load earlier messages'
@@ -5847,6 +5895,7 @@ export function useDesktopState() {
     activeReasoningItemId = ''
     shouldAutoScrollOnNextAgentEvent = false
     persistedMessagesByThreadId.value = {}
+    olderCursorByThreadId.value = {}
     livePlanMessagesByThreadId.value = {}
     liveAgentMessagesByThreadId.value = {}
     liveReasoningTextByThreadId.value = {}

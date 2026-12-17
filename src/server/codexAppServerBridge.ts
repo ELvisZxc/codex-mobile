@@ -6638,6 +6638,31 @@ class AppServerProcess {
     return promise
   }
 
+  async getThreadTurnCount(threadId: string): Promise<number> {
+    let cursor: string | null = null
+    let total = 0
+    const seenCursors = new Set<string>()
+
+    for (let page = 0; page < 1000; page += 1) {
+      const params: Record<string, unknown> = {
+        threadId,
+        limit: 100,
+        sortDirection: 'asc',
+        itemsView: 'summary',
+      }
+      if (cursor) params.cursor = cursor
+      const response = asRecord(await this.rpc('thread/turns/list', params))
+      const rows = Array.isArray(response?.data) ? response.data : []
+      total += rows.length
+      const nextCursor = readNonEmptyString(response?.nextCursor)
+      if (!nextCursor || seenCursors.has(nextCursor)) break
+      seenCursors.add(nextCursor)
+      cursor = nextCursor
+    }
+
+    return total
+  }
+
   cacheLiveState(threadId: string, data: unknown, turnCount: number, sessionSize: number): void {
     this.liveStateCache.set(threadId, { data, turnCount, sessionSize })
   }
@@ -8053,6 +8078,10 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         try {
           const threadId = url.searchParams.get('threadId')?.trim() ?? ''
           const beforeTurnId = url.searchParams.get('beforeTurnId')?.trim() ?? ''
+          const cursor = url.searchParams.get('cursor')?.trim() ?? ''
+          const resumeRequested = ['1', 'true'].includes(url.searchParams.get('resume')?.trim().toLowerCase() ?? '')
+          const beforeStartRaw = url.searchParams.get('beforeStartTurnIndex')?.trim() ?? ''
+          const beforeStartTurnIndex = Number.parseInt(beforeStartRaw, 10)
           const limitRaw = url.searchParams.get('limit')?.trim() ?? String(THREAD_RESPONSE_TURN_LIMIT)
           const limit = Math.max(1, Math.min(50, Number.parseInt(limitRaw, 10) || THREAD_RESPONSE_TURN_LIMIT))
           if (!threadId) {
@@ -8060,53 +8089,142 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
             return
           }
 
-          const threadReadResult = mergeStreamTurnErrorsIntoThreadResult(appServer, await appServer.readThreadForTurnPage(threadId))
-          const record = asRecord(threadReadResult)
-          const thread = asRecord(record?.thread)
-          if (!record || !thread) {
-            setJson(res, 502, { error: 'thread/read returned an invalid thread response' })
-            return
-          }
+          // 保留旧版 beforeTurnId 兜底，兼容尚未刷新的前端缓存。
+          if (beforeTurnId && !cursor && !resumeRequested) {
+            const threadReadResult = mergeStreamTurnErrorsIntoThreadResult(appServer, await appServer.readThreadForTurnPage(threadId))
+            const record = asRecord(threadReadResult)
+            const thread = asRecord(record?.thread)
+            if (!record || !thread) {
+              setJson(res, 502, { error: 'thread/read returned an invalid thread response' })
+              return
+            }
 
-          const turns = Array.isArray(thread.turns) ? thread.turns : []
-          const beforeIndex = beforeTurnId
-            ? turns.findIndex((turn) => asRecord(turn)?.id === beforeTurnId)
-            : turns.length
-          if (beforeTurnId && beforeIndex < 0) {
-            setJson(res, 200, {
-              result: {
-                ...record,
-                thread: {
-                  ...thread,
-                  turns: [],
+            const turns = Array.isArray(thread.turns) ? thread.turns : []
+            const beforeIndex = turns.findIndex((turn) => asRecord(turn)?.id === beforeTurnId)
+            if (beforeIndex < 0) {
+              setJson(res, 200, {
+                result: {
+                  ...record,
+                  thread: {
+                    ...thread,
+                    turns: [],
+                  },
                 },
+                startTurnIndex: 0,
+                hasMoreOlder: false,
+                nextCursor: null,
+              })
+              return
+            }
+
+            const startIndex = Math.max(0, beforeIndex - limit)
+            const pageTurns = turns.slice(startIndex, beforeIndex)
+            const pagedResult = {
+              ...record,
+              thread: {
+                ...thread,
+                turns: pageTurns,
               },
-              startTurnIndex: 0,
-              hasMoreOlder: false,
+            }
+            const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', pagedResult)
+            const result = await mergeSessionSkillInputsIntoThreadResult(sanitized)
+
+            setJson(res, 200, {
+              result,
+              startTurnIndex: startIndex,
+              hasMoreOlder: startIndex > 0,
+              nextCursor: null,
             })
             return
           }
 
-          const endIndex = beforeIndex
-          const startIndex = Math.max(0, endIndex - limit)
-          const pageTurns = turns.slice(startIndex, endIndex)
-          const pagedResult = {
-            ...record,
+          let baseRecord: Record<string, unknown>
+          let baseThread: Record<string, unknown>
+          let pageTurns: unknown[] = []
+          let nextCursor: string | null = null
+
+          if (resumeRequested) {
+            const resumeResult = await callRpcWithArchiveRecovery(appServer, 'thread/resume', {
+              threadId,
+              excludeTurns: true,
+              initialTurnsPage: {
+                limit,
+                sortDirection: 'desc',
+                itemsView: 'full',
+              },
+            })
+            const resumeRecord = asRecord(resumeResult)
+            const resumeThread = asRecord(resumeRecord?.thread)
+            if (!resumeRecord || !resumeThread) {
+              setJson(res, 502, { error: 'thread/resume returned an invalid thread response' })
+              return
+            }
+            const initialPage = asRecord(resumeRecord.initialTurnsPage)
+            const descTurns = Array.isArray(initialPage?.data) ? initialPage.data : []
+            pageTurns = [...descTurns].reverse()
+            nextCursor = readNonEmptyString(initialPage?.nextCursor) || null
+            if (pageTurns.length === 0 && !initialPage && Array.isArray(resumeThread.turns)) {
+              pageTurns = resumeThread.turns
+            }
+            baseRecord = resumeRecord
+            baseThread = resumeThread
+          } else {
+            const metadataResult = await callRpcWithArchiveRecovery(appServer, 'thread/read', {
+              threadId,
+              includeTurns: false,
+            })
+            const metadataRecord = asRecord(metadataResult)
+            const metadataThread = asRecord(metadataRecord?.thread)
+            if (!metadataRecord || !metadataThread) {
+              setJson(res, 502, { error: 'thread/read returned an invalid thread response' })
+              return
+            }
+
+            const pageParams: Record<string, unknown> = {
+              threadId,
+              limit,
+              sortDirection: 'desc',
+              itemsView: 'full',
+            }
+            if (cursor) pageParams.cursor = cursor
+            const pageResult = asRecord(await appServer.rpc('thread/turns/list', pageParams))
+            const descTurns = Array.isArray(pageResult?.data) ? pageResult.data : []
+            pageTurns = [...descTurns].reverse()
+            nextCursor = readNonEmptyString(pageResult?.nextCursor) || null
+            baseRecord = metadataRecord
+            baseThread = metadataThread
+          }
+
+          let startTurnIndex = 0
+          if (cursor) {
+            startTurnIndex = Number.isFinite(beforeStartTurnIndex)
+              ? Math.max(0, beforeStartTurnIndex - pageTurns.length)
+              : 0
+          } else if (nextCursor) {
+            const totalTurns = await appServer.getThreadTurnCount(threadId)
+            startTurnIndex = Math.max(0, totalTurns - pageTurns.length)
+          }
+
+          const threadReadResult = {
+            ...baseRecord,
             thread: {
-              ...thread,
+              ...baseThread,
               turns: pageTurns,
             },
+            threadTurnStartIndex: startTurnIndex,
           }
-          const sanitized = await sanitizeThreadTurnsInlinePayloads('thread/read', pagedResult)
-          const result = await mergeSessionSkillInputsIntoThreadResult(sanitized)
+          const errorMergedResult = mergeStreamTurnErrorsIntoThreadResult(appServer, threadReadResult)
+          const sanitizedResult = await sanitizeThreadTurnsInlinePayloads('thread/read', errorMergedResult)
+          const result = await mergeSessionSkillInputsIntoThreadResult(sanitizedResult)
 
           setJson(res, 200, {
             result,
-            startTurnIndex: startIndex,
-            hasMoreOlder: startIndex > 0,
+            startTurnIndex,
+            hasMoreOlder: Boolean(nextCursor),
+            nextCursor,
           })
         } catch (error) {
-          setJson(res, 500, { error: getErrorMessage(error, 'Failed to load earlier thread messages') })
+          setJson(res, 500, { error: getErrorMessage(error, 'Failed to load thread page') })
         }
         return
       }

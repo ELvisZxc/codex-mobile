@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { compactThread, getAvailableModelIds, getThreadDetail, listDirectoryComposioConnectors, resumeThread, startThreadTurn } from './codexGateway'
+import { compactThread, getAvailableModelIds, getOlderThreadMessages, getThreadDetail, listDirectoryComposioConnectors, resumeThread, startThreadTurn } from './codexGateway'
 
 function mockRpcFetch(): { requests: Array<{ method: string, params: Record<string, unknown> }> } {
   const requests: Array<{ method: string, params: Record<string, unknown> }> = []
@@ -197,20 +197,29 @@ describe('getThreadDetail', () => {
     vi.unstubAllGlobals()
   })
 
-  it('reads modelProvider from nested thread payloads returned by thread/read', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const body = typeof init?.body === 'string'
-        ? JSON.parse(init.body) as { method: string; params: Record<string, unknown> }
-        : { method: '', params: {} }
-      expect(body.method).toBe('thread/read')
+  it('reads modelProvider from the latest paginated thread result', async () => {
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      requests.push(String(input))
       return new Response(JSON.stringify({
         result: {
           thread: {
-            id: body.params.threadId,
+            id: 'legacy-thread',
             modelProvider: 'opencode_zen',
-            turns: [],
+            turns: [
+              {
+                id: 'turn-2',
+                status: 'completed',
+                items: [
+                  { id: 'message-2', type: 'agentMessage', text: 'latest reply' },
+                ],
+              },
+            ],
           },
         },
+        startTurnIndex: 2,
+        hasMoreOlder: true,
+        nextCursor: 'older-cursor',
       }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -219,7 +228,69 @@ describe('getThreadDetail', () => {
 
     await expect(getThreadDetail('legacy-thread')).resolves.toMatchObject({
       modelProvider: 'opencode_zen',
+      hasMoreOlder: true,
+      nextCursor: 'older-cursor',
+      messages: [
+        expect.objectContaining({
+          id: 'message-2',
+          turnId: 'turn-2',
+          turnIndex: 2,
+          text: 'latest reply',
+        }),
+      ],
     })
+    expect(requests).toEqual(['/codex-api/thread-turn-page?threadId=legacy-thread&limit=10'])
+  })
+})
+
+describe('getOlderThreadMessages', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('uses the opaque cursor and returns the page start index', async () => {
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      requests.push(String(input))
+      return new Response(JSON.stringify({
+        result: {
+          thread: {
+            id: 'thread-page',
+            turns: [
+              {
+                id: 'turn-0',
+                status: 'completed',
+                items: [
+                  { id: 'message-0', type: 'agentMessage', text: 'older reply' },
+                ],
+              },
+            ],
+          },
+        },
+        startTurnIndex: 4,
+        hasMoreOlder: false,
+        nextCursor: null,
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }))
+
+    await expect(getOlderThreadMessages('thread-page', 'older-cursor', 5)).resolves.toMatchObject({
+      hasMoreOlder: false,
+      nextCursor: null,
+      startTurnIndex: 4,
+      messages: [
+        expect.objectContaining({
+          id: 'message-0',
+          turnId: 'turn-0',
+          turnIndex: 4,
+        }),
+      ],
+    })
+    expect(requests).toEqual([
+      '/codex-api/thread-turn-page?threadId=thread-page&limit=10&cursor=older-cursor&beforeStartTurnIndex=5',
+    ])
   })
 })
 
@@ -229,13 +300,61 @@ describe('resumeThread', () => {
     vi.unstubAllGlobals()
   })
 
+  it('resumes with the latest turn page instead of hydrating full history', async () => {
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      requests.push(String(input))
+      return new Response(JSON.stringify({
+        result: {
+          model: 'gpt-test',
+          modelProvider: 'fasthub',
+          thread: {
+            id: 'resume-page-thread',
+            model: 'gpt-test',
+            modelProvider: 'fasthub',
+            status: { type: 'idle' },
+            turns: [
+              {
+                id: 'turn-7',
+                status: 'completed',
+                items: [
+                  { id: 'resume-message', type: 'agentMessage', text: 'resumed latest reply' },
+                ],
+              },
+            ],
+          },
+        },
+        startTurnIndex: 6,
+        hasMoreOlder: true,
+        nextCursor: 'resume-older-cursor',
+      }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }))
+
+    await expect(resumeThread('resume-page-thread')).resolves.toMatchObject({
+      model: 'gpt-test',
+      modelProvider: 'fasthub',
+      hasMoreOlder: true,
+      nextCursor: 'resume-older-cursor',
+      messages: [
+        expect.objectContaining({
+          id: 'resume-message',
+          turnId: 'turn-7',
+          turnIndex: 6,
+        }),
+      ],
+    })
+    expect(requests).toEqual([
+      '/codex-api/thread-turn-page?threadId=resume-page-thread&limit=10&resume=1',
+    ])
+  })
+
   it('coalesces repeated resume failures for the same thread', async () => {
-    const requests: Array<{ method: string; params: Record<string, unknown> }> = []
-    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const body = typeof init?.body === 'string'
-        ? JSON.parse(init.body) as { method: string; params: Record<string, unknown> }
-        : { method: '', params: {} }
-      requests.push(body)
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      requests.push(String(input))
       return new Response(JSON.stringify({ error: 'no rollout found for thread id missing-thread' }), {
         status: 502,
         headers: { 'Content-Type': 'application/json' },
@@ -249,18 +368,15 @@ describe('resumeThread', () => {
 
     expect(results.every((result) => result.status === 'rejected')).toBe(true)
     expect(requests).toEqual([
-      { method: 'thread/resume', params: { threadId: 'missing-thread' } },
+      '/codex-api/thread-turn-page?threadId=missing-thread&limit=10&resume=1',
     ])
   })
 
   it('evicts a stalled resume so later resume attempts are not pinned forever', async () => {
     vi.useFakeTimers()
-    const requests: Array<{ method: string; params: Record<string, unknown> }> = []
-    vi.stubGlobal('fetch', vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
-      const body = typeof init?.body === 'string'
-        ? JSON.parse(init.body) as { method: string; params: Record<string, unknown> }
-        : { method: '', params: {} }
-      requests.push(body)
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+      requests.push(String(input))
       return new Promise<Response>(() => undefined)
     }))
 
@@ -273,8 +389,8 @@ describe('resumeThread', () => {
     const retried = resumeThread('stalled-thread')
     expect(retried).not.toBe(first)
     expect(requests).toEqual([
-      { method: 'thread/resume', params: { threadId: 'stalled-thread' } },
-      { method: 'thread/resume', params: { threadId: 'stalled-thread' } },
+      '/codex-api/thread-turn-page?threadId=stalled-thread&limit=10&resume=1',
+      '/codex-api/thread-turn-page?threadId=stalled-thread&limit=10&resume=1',
     ])
   })
 })

@@ -714,6 +714,7 @@ function normalizeSpeedMode(value: unknown): SpeedMode {
 
 const INITIAL_THREAD_LIST_LIMIT = 50
 const BACKGROUND_THREAD_LIST_LIMIT = 100
+const INITIAL_THREAD_TURN_PAGE_LIMIT = 10
 
 export type ThreadGroupsPage = {
   groups: UiProjectGroup[]
@@ -725,8 +726,71 @@ export type ThreadTurnPage = {
   inProgress: boolean
   activeTurnId: string
   hasMoreOlder: boolean
+  nextCursor: string | null
   startTurnIndex: number
   turnIndexByTurnId: ThreadTurnIndexById
+}
+
+type ThreadTurnPageRequestOptions = {
+  cursor?: string | null
+  beforeStartTurnIndex?: number
+  limit?: number
+  resume?: boolean
+}
+
+type ThreadTurnPageResponse = {
+  result: ThreadReadResponse
+  hasMoreOlder: boolean
+  nextCursor: string | null
+  startTurnIndex: number
+}
+
+function readThreadPageNextCursor(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null
+}
+
+async function requestThreadTurnPageV2(
+  threadId: string,
+  options: ThreadTurnPageRequestOptions = {},
+): Promise<ThreadTurnPageResponse> {
+  const params = new URLSearchParams({
+    threadId,
+    limit: String(options.limit ?? INITIAL_THREAD_TURN_PAGE_LIMIT),
+  })
+  if (options.resume === true) params.set('resume', '1')
+  if (options.cursor) params.set('cursor', options.cursor)
+  if (typeof options.beforeStartTurnIndex === 'number' && Number.isFinite(options.beforeStartTurnIndex)) {
+    params.set('beforeStartTurnIndex', String(Math.max(0, Math.floor(options.beforeStartTurnIndex))))
+  }
+
+  const response = await fetch(`/codex-api/thread-turn-page?${params.toString()}`)
+  if (!response.ok) {
+    throw new Error(`Thread page request failed with ${response.status}`)
+  }
+  const payload = await response.json() as {
+    result?: ThreadReadResponse
+    hasMoreOlder?: unknown
+    startTurnIndex?: unknown
+    nextCursor?: unknown
+  }
+  if (!payload.result) {
+    throw new Error('Thread page response did not include a thread result')
+  }
+  const startTurnIndex = Math.max(
+    0,
+    Math.floor(
+      typeof payload.startTurnIndex === 'number'
+        ? payload.startTurnIndex
+        : readThreadTurnStartIndex(payload.result),
+    ),
+  )
+  const nextCursor = readThreadPageNextCursor(payload.nextCursor)
+  return {
+    result: payload.result,
+    hasMoreOlder: payload.hasMoreOlder === true || nextCursor !== null,
+    nextCursor,
+    startTurnIndex,
+  }
 }
 
 async function getThreadGroupsPageV2(cursor: string | null, limit: number): Promise<ThreadGroupsPage> {
@@ -746,11 +810,8 @@ async function getThreadGroupsPageV2(cursor: string | null, limit: number): Prom
 }
 
 async function getThreadMessagesV2(threadId: string): Promise<UiMessage[]> {
-  const payload = await callRpc<ThreadReadResponse>('thread/read', {
-    threadId,
-    includeTurns: true,
-  })
-  return normalizeThreadMessagesV2(payload, readThreadTurnStartIndex(payload))
+  const page = await requestThreadTurnPageV2(threadId)
+  return normalizeThreadMessagesV2(page.result, page.startTurnIndex)
 }
 
 async function getThreadSummaryV2(threadId: string): Promise<UiThread> {
@@ -768,52 +829,43 @@ async function getThreadDetailV2(threadId: string): Promise<{
   inProgress: boolean
   activeTurnId: string
   hasMoreOlder: boolean
+  nextCursor: string | null
   turnIndexByTurnId: ThreadTurnIndexById
 }> {
-  const payload = await callRpc<ThreadReadResponse>('thread/read', {
-    threadId,
-    includeTurns: true,
-  })
-  const startTurnIndex = readThreadTurnStartIndex(payload)
-  const normalized = normalizeThreadMessagesV2(payload, startTurnIndex)
+  const page = await requestThreadTurnPageV2(threadId)
+  const payload = page.result
+  const normalized = normalizeThreadMessagesV2(payload, page.startTurnIndex)
   return {
     model: normalizeThreadModelFromPayload(payload),
     modelProvider: normalizeThreadModelProviderFromPayload(payload),
     messages: normalized,
     inProgress: readThreadInProgressFromResponse(payload),
     activeTurnId: readActiveTurnIdFromResponse(payload),
-    hasMoreOlder: startTurnIndex > 0,
-    turnIndexByTurnId: buildTurnIndexByTurnId(payload, startTurnIndex),
+    hasMoreOlder: page.hasMoreOlder,
+    nextCursor: page.nextCursor,
+    turnIndexByTurnId: buildTurnIndexByTurnId(payload, page.startTurnIndex),
   }
 }
 
-async function getOlderThreadMessagesV2(threadId: string, beforeTurnId: string, limit = 10): Promise<ThreadTurnPage> {
-  const params = new URLSearchParams({
-    threadId,
-    beforeTurnId,
-    limit: String(limit),
+async function getOlderThreadMessagesV2(
+  threadId: string,
+  cursor: string,
+  beforeStartTurnIndex: number,
+  limit = INITIAL_THREAD_TURN_PAGE_LIMIT,
+): Promise<ThreadTurnPage> {
+  const page = await requestThreadTurnPageV2(threadId, {
+    cursor,
+    beforeStartTurnIndex,
+    limit,
   })
-  const response = await fetch(`/codex-api/thread-turn-page?${params.toString()}`)
-  if (!response.ok) {
-    throw new Error(`Older thread page request failed with ${response.status}`)
-  }
-  const payload = await response.json() as {
-    result?: ThreadReadResponse
-    hasMoreOlder?: unknown
-    startTurnIndex?: unknown
-  }
-  if (!payload.result) {
-    throw new Error('Older thread page response did not include a thread result')
-  }
-  const startTurnIndex = Math.max(0, Math.floor(typeof payload.startTurnIndex === 'number' ? payload.startTurnIndex : 0))
-
   return {
-    messages: normalizeThreadMessagesV2(payload.result, startTurnIndex),
-    inProgress: readThreadInProgressFromResponse(payload.result),
-    activeTurnId: readActiveTurnIdFromResponse(payload.result),
-    hasMoreOlder: payload.hasMoreOlder === true,
-    startTurnIndex,
-    turnIndexByTurnId: buildTurnIndexByTurnId(payload.result, startTurnIndex),
+    messages: normalizeThreadMessagesV2(page.result, page.startTurnIndex),
+    inProgress: readThreadInProgressFromResponse(page.result),
+    activeTurnId: readActiveTurnIdFromResponse(page.result),
+    hasMoreOlder: page.hasMoreOlder,
+    nextCursor: page.nextCursor,
+    startTurnIndex: page.startTurnIndex,
+    turnIndexByTurnId: buildTurnIndexByTurnId(page.result, page.startTurnIndex),
   }
 }
 
@@ -863,6 +915,7 @@ export async function getThreadDetail(threadId: string): Promise<{
   inProgress: boolean
   activeTurnId: string
   hasMoreOlder: boolean
+  nextCursor?: string | null
   turnIndexByTurnId: ThreadTurnIndexById
 }> {
   try {
@@ -872,9 +925,14 @@ export async function getThreadDetail(threadId: string): Promise<{
   }
 }
 
-export async function getOlderThreadMessages(threadId: string, beforeTurnId: string, limit?: number): Promise<ThreadTurnPage> {
+export async function getOlderThreadMessages(
+  threadId: string,
+  cursor: string,
+  beforeStartTurnIndex: number,
+  limit?: number,
+): Promise<ThreadTurnPage> {
   try {
-    return await getOlderThreadMessagesV2(threadId, beforeTurnId, limit)
+    return await getOlderThreadMessagesV2(threadId, cursor, beforeStartTurnIndex, limit)
   } catch (error) {
     throw normalizeCodexApiError(error, `Failed to load earlier messages for thread ${threadId}`, 'thread/read')
   }
@@ -1511,6 +1569,7 @@ export type ResumedThread = {
   inProgress: boolean
   activeTurnId: string
   hasMoreOlder: boolean
+  nextCursor?: string | null
   turnIndexByTurnId: ThreadTurnIndexById
 }
 
@@ -1522,17 +1581,18 @@ export async function resumeThread(threadId: string): Promise<ResumedThread> {
   if (existing) return existing
 
   const promise = (async () => {
-    const payload = await callRpc<ThreadResumeResponse>('thread/resume', { threadId })
-    const startTurnIndex = readThreadTurnStartIndex(payload)
-    const messages = normalizeThreadMessagesV2(payload, startTurnIndex)
+    const page = await requestThreadTurnPageV2(threadId, { resume: true })
+    const payload = page.result
+    const messages = normalizeThreadMessagesV2(payload, page.startTurnIndex)
     return {
       model: normalizeThreadModelFromPayload(payload),
       modelProvider: normalizeThreadModelProviderFromPayload(payload),
       messages,
       inProgress: readThreadInProgressFromResponse(payload),
       activeTurnId: readActiveTurnIdFromResponse(payload),
-      hasMoreOlder: startTurnIndex > 0,
-      turnIndexByTurnId: buildTurnIndexByTurnId(payload, startTurnIndex),
+      hasMoreOlder: page.hasMoreOlder,
+      nextCursor: page.nextCursor,
+      turnIndexByTurnId: buildTurnIndexByTurnId(payload, page.startTurnIndex),
     }
   })()
 
