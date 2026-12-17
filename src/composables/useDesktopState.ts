@@ -1,3 +1,4 @@
+import { NOTIFICATION_UPDATE_EVENT } from '../api/turnNotifications'
 import { computed, ref } from 'vue'
 import {
 
@@ -5779,6 +5780,10 @@ export function useDesktopState() {
       if (notification.method === 'ready') {
         clearAllTransientTurnErrors()
         void recoverBridgeState()
+        return
+      }
+      if (notification.method === 'thread/notificationAvailable') {
+        window.dispatchEvent(new Event(NOTIFICATION_UPDATE_EVENT))
         return
       }
       applyRealtimeUpdates(notification)

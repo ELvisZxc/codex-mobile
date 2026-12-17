@@ -14,6 +14,8 @@ import { writeFile } from 'node:fs/promises'
 import { handleAccountRoutes } from './accountRoutes.js'
 import { buildAppServerArgs } from './appServerRuntimeConfig.js'
 import { createThreadTitleGenerator, parseThreadTitleRequest, runEphemeralTitleSummary } from './threadTitle.js'
+import { TurnNotificationService } from './turnNotifications.js'
+import { handleTurnNotificationRoutes } from './turnNotificationRoutes.js'
 import { callRpcWithRateLimitDecodeRecovery } from './rateLimitDecodeRecovery.js'
 import { handleReviewRoutes } from './reviewGit.js'
 import { handleSkillsRoutes, initializeSkillsSyncOnStartup } from './skillsRoutes.js'
@@ -7334,11 +7336,21 @@ type SharedBridgeState = {
   methodCatalog: MethodCatalog
   telegramBridge: TelegramThreadBridge
   backendQueueProcessor: BackendQueueProcessor
+  notifications?: TurnNotificationService
 }
 
 const SHARED_BRIDGE_KEY = '__codexRemoteSharedBridge__'
 const SHARED_BRIDGE_VERSION = 'experimental-api-v2'
 
+// createTurnNotificationService 复用主 app-server 与现有队列，不另起模型或监控进程。
+function createTurnNotificationService(appServer: AppServerProcess): TurnNotificationService {
+  return new TurnNotificationService({
+    statePath: join(getCodexHomeDir(), 'thread-notifications.json'),
+    source: appServer,
+    queued: async (threadId) => ((await readThreadQueueState())[threadId]?.length ?? 0) > 0,
+  })
+}
+// getSharedBridgeState 保持事件源单例，并在服务重建时恢复通知监听。
 function getSharedBridgeState(): SharedBridgeState {
   const globalScope = globalThis as typeof globalThis & {
     [SHARED_BRIDGE_KEY]?: SharedBridgeState
@@ -7347,10 +7359,12 @@ function getSharedBridgeState(): SharedBridgeState {
   const existing = globalScope[SHARED_BRIDGE_KEY]
   if (existing) {
     if (existing.version === SHARED_BRIDGE_VERSION && existing.terminalManager) {
+      if (!existing.notifications || existing.notifications.isDisposed) existing.notifications = createTurnNotificationService(existing.appServer)
       return existing
     }
     existing.appServer.dispose()
     existing.backendQueueProcessor?.dispose()
+    existing.notifications?.dispose()
     existing.terminalManager?.dispose()
   }
 
@@ -7363,6 +7377,7 @@ function getSharedBridgeState(): SharedBridgeState {
     terminalManager,
     methodCatalog: new MethodCatalog(),
     backendQueueProcessor,
+    notifications: createTurnNotificationService(appServer),
     telegramBridge: new TelegramThreadBridge(appServer, {
       onChatSeen: (chatId) => {
         void rememberTelegramChatId(chatId).catch(() => {})
@@ -7451,7 +7466,8 @@ async function buildThreadSearchIndex(appServer: AppServerProcess): Promise<Thre
 
 // createCodexBridgeMiddleware 提供 UI 桥接接口，并将新对话标题摘要与正常会话隔离。
 export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
-  const { appServer, terminalManager, methodCatalog, telegramBridge, backendQueueProcessor } = getSharedBridgeState()
+  const { appServer, terminalManager, methodCatalog, telegramBridge, backendQueueProcessor, notifications } = getSharedBridgeState()
+  const notificationService = notifications!
   // 摘要 worker 独立于正常聊天，复用提供商配置且不广播临时事件。
   const titleGenerator = createThreadTitleGenerator((request) => runEphemeralTitleSummary(
     request, new AppServerProcess(), { cwd: tmpdir() },
@@ -7535,6 +7551,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
       }
 
       const url = new URL(req.url, 'http://localhost')
+      if (await handleTurnNotificationRoutes(req, res, url, notificationService, readJsonBody)) return
 
       if (url.pathname === '/codex-api/zen-proxy/v1/responses' && req.method === 'POST') {
         if (!isLoopbackRemoteAddress(req.socket.remoteAddress)) {
@@ -7967,10 +7984,14 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
 	          return
 	        }
 
+        const notificationThreadId = readNonEmptyString(asRecord(body.params)?.threadId)
+        const notificationAttemptId = body.method === 'turn/start' && notificationThreadId ? randomUUID() : ''
+        if (notificationAttemptId) await notificationService.beginAttempt(notificationThreadId, notificationAttemptId).catch(() => {})
         let rpcResult: unknown
         try {
           rpcResult = await callRpcWithArchiveRecovery(appServer, body.method, body.params ?? null)
         } catch (error) {
+          if (notificationAttemptId) void notificationService.failAttempt(notificationAttemptId, error).catch(() => {})
 	          if (body.method === 'account/rateLimits/read' && isUnauthenticatedRateLimitError(error)) {
 	            setJson(res, 200, { result: null })
 	            return
@@ -8002,6 +8023,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
           }
 		          throw error
 		        }
+        if (notificationAttemptId) void notificationService.endAttempt(notificationAttemptId).catch(() => {})
         const trimmedResult = trimThreadTurnsInRpcResult(body.method, rpcResult)
         const errorMergedResult = THREAD_METHODS_WITH_TURNS.has(body.method)
           ? mergeStreamTurnErrorsIntoThreadResult(appServer, trimmedResult)
@@ -9660,6 +9682,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     telegramBridge.stop()
     terminalManager.dispose()
     backendQueueProcessor.dispose()
+    notificationService.dispose()
     appServer.dispose()
   }
   middleware.subscribeNotifications = (
@@ -9671,6 +9694,9 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
         atIso: new Date().toISOString(),
       })
     })
+    const unsubscribeNotifications = notificationService.subscribe(() => {
+      listener({ method: 'thread/notificationAvailable', params: {}, atIso: new Date().toISOString() })
+    })
     const unsubscribeTerminal = terminalManager.subscribe((notification) => {
       listener({
         ...notification,
@@ -9680,6 +9706,7 @@ export function createCodexBridgeMiddleware(): CodexBridgeMiddleware {
     return () => {
       unsubscribeAppServer()
       unsubscribeTerminal()
+      unsubscribeNotifications()
     }
   }
 

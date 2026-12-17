@@ -26,3 +26,4 @@ Return to the [manual test index](../../tests.md).
 | [Toolbar new thread keeps active project](toolbar-new-thread-keeps-active-project.md) |
 | [Feature: Issue/MR first-question summary titles](issue-mr-thread-titles.md) |
 | [Feature: Handoff chats inherit task titles](handoff-thread-titles.md) |
+| [Feature: 最近活跃线程完成与异常通知](thread-notifications.md) · [实现与验证现状](../../docs/thread-notifications-validation.md) |

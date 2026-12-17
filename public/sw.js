@@ -1,3 +1,6 @@
+// 通知展示独立于缓存策略，保留现有应用壳和 API 绕过行为。
+importScripts('/notification-worker.js')
+
 const CACHE_NAME = 'codexweb-shell-v2'
 const APP_SHELL_PATHS = ['/', '/manifest.webmanifest']
 const STATIC_DESTINATIONS = new Set(['document', 'script', 'style', 'image', 'font'])
