@@ -1525,8 +1525,7 @@ export function filterGroupsByWorkspaceRoots(
   return orderGroupsByWorkspaceProjectOrder(filteredGroups, rootsState, duplicateLeafNames)
 }
 
-// useDesktopState 管理对话、线程状态及可跨页面刷新的活动计时信息。
-// useDesktopState 维护桌面对话状态，并协调发送、实时刷新与新对话自动命名。
+// useDesktopState 维护桌面对话状态，并协调发送、实时刷新、活动计时与自动命名。
 export function useDesktopState() {
   const projectGroups = ref<UiProjectGroup[]>([])
   const sourceGroups = ref<UiProjectGroup[]>([])
