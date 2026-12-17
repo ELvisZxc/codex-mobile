@@ -1,5 +1,5 @@
 <template>
-  <section class="conversation-root" @contextmenu.capture="onConversationContextMenu">
+  <section class="conversation-root" @click="onConversationClick" @contextmenu.capture="onConversationContextMenu">
     <p v-if="isLoading" class="conversation-loading">Loading messages...</p>
 
     <p
@@ -351,7 +351,7 @@
                 <div
                   v-else
                   class="message-text-flow"
-                  v-memo="[message.id, message.text, props.cwd, highlightCacheVersion, markdownImageFailureVersion]"
+                  v-memo="[message.id, message.text, props.cwd, highlightCacheVersion, markdownImageFailureVersion, uiLanguage]"
                 >
                   <template v-for="(block, blockIndex) in getMessageBlocks(message)" :key="`block-${blockIndex}`">
                     <p v-if="block.kind === 'paragraph'" class="message-text">
@@ -575,7 +575,19 @@
                       </table>
                     </div>
                     <div v-else-if="block.kind === 'codeBlock'" class="message-code-block">
-                      <div v-if="block.language" class="message-code-language">{{ block.language }}</div>
+                      <div class="message-code-language">
+                        <span class="message-code-language-label">{{ block.language }}</span>
+                        <button
+                          type="button"
+                          class="message-code-copy-button"
+                          data-code-copy-button
+                          :aria-label="codeBlockCopyDefaultText.ariaLabel"
+                          :title="codeBlockCopyDefaultText.ariaLabel"
+                        >
+                          <IconTablerCopy class="message-code-copy-icon" />
+                          <span class="message-code-copy-label">{{ codeBlockCopyDefaultText.label }}</span>
+                        </button>
+                      </div>
                       <pre class="message-code-pre"><code class="hljs" v-html="renderCachedHighlightedCodeAsHtml(block.language, block.value)"></code></pre>
                     </div>
                     <hr v-else-if="block.kind === 'thematicBreak'" class="message-divider" />
@@ -938,6 +950,8 @@ import type { UiFileChange, UiLiveOverlay, UiMessage, UiPlanStep, UiServerReques
 import { updateThreadFileChanges } from '../../api/codexGateway'
 import { useFeedbackDiagnostics } from '../../composables/useFeedbackDiagnostics'
 import { useMobile } from '../../composables/useMobile'
+import { useUiLanguage } from '../../composables/useUiLanguage'
+import { codeBlockCopyButtonText, readCodeBlockCopyText } from '../../utils/codeBlockCopy'
 import { copyTextToClipboard, copyTextWithSelectionFallback } from '../../utils/clipboard'
 import { formatConversationTimestamp, formatProcessedDuration } from '../../utils/turnDuration'
 
@@ -965,6 +979,8 @@ const fileLinkContextMenuY = ref(0)
 const fileLinkContextBrowseUrl = ref('')
 const fileLinkContextEditUrl = ref('')
 const { isMobile } = useMobile()
+const { t, uiLanguage } = useUiLanguage()
+const codeBlockCopyDefaultText = computed(() => codeBlockCopyButtonText(false, t))
 const { buildFeedbackMailto, feedbackMailtoBase, recordVisibleFailure } = useFeedbackDiagnostics()
 const feedbackMailto = feedbackMailtoBase()
 
@@ -1406,6 +1422,8 @@ let conversationScrollFrame = 0
 let bottomLockFrame = 0
 let bottomLockFramesLeft = 0
 let copiedMessageResetTimer: ReturnType<typeof setTimeout> | null = null
+const CODE_COPY_RESET_MS = 1800
+const codeCopyResetTimers = new Map<HTMLButtonElement, ReturnType<typeof setTimeout>>()
 let conversationScrollPromise: Promise<void> | null = null
 const trackedPendingImages = new WeakSet<HTMLImageElement>()
 const highlightJsModule = ref<HighlightJsModule | null>(null)
@@ -1427,6 +1445,7 @@ type MarkdownHtmlCacheEntry = {
   text: string
   cwd: string
   highlightVersion: number
+  uiLanguage: string
   html: string
 }
 
@@ -2393,6 +2412,51 @@ async function copyResponse(anchorMessageId: string): Promise<void> {
     }
     copiedMessageResetTimer = null
   }, 1800)
+}
+
+function setCodeBlockCopyButtonState(button: HTMLButtonElement, copied: boolean): void {
+  const text = codeBlockCopyButtonText(copied, t)
+  button.dataset.copied = copied ? 'true' : 'false'
+  button.setAttribute('aria-label', text.ariaLabel)
+  button.title = text.ariaLabel
+  const label = button.querySelector<HTMLElement>('.message-code-copy-label')
+  if (label) label.textContent = text.label
+}
+
+function scheduleCodeBlockCopyReset(button: HTMLButtonElement): void {
+  const existingTimer = codeCopyResetTimers.get(button)
+  if (existingTimer) clearTimeout(existingTimer)
+  const timer = setTimeout(() => {
+    codeCopyResetTimers.delete(button)
+    setCodeBlockCopyButtonState(button, false)
+  }, CODE_COPY_RESET_MS)
+  codeCopyResetTimers.set(button, timer)
+}
+
+async function copyCodeBlockFromButton(button: HTMLButtonElement): Promise<void> {
+  const content = readCodeBlockCopyText(button)
+  if (!content) return
+
+  let copied = false
+  try {
+    await copyTextToClipboard(content)
+    copied = true
+  } catch {
+    copied = false
+  }
+  if (!copied) copied = copyTextWithSelectionFallback(content)
+  if (!copied) return
+
+  setCodeBlockCopyButtonState(button, true)
+  scheduleCodeBlockCopyReset(button)
+}
+
+function onConversationClick(event: MouseEvent): void {
+  const target = event.target
+  if (!(target instanceof Element)) return
+  const button = target.closest('[data-code-copy-button]')
+  if (!(button instanceof HTMLButtonElement)) return
+  void copyCodeBlockFromButton(button)
 }
 
 function forkResponse(anchorMessageId: string): void {
@@ -3708,6 +3772,19 @@ function tableCellAlignmentStyle(alignment: TableAlignment): string {
   return ` style="text-align:${alignment}"`
 }
 
+function renderCodeBlockCopyButtonAsHtml(): string {
+  const text = codeBlockCopyButtonText(false, t)
+  return [
+    '<button type="button" class="message-code-copy-button" data-code-copy-button',
+    ` aria-label="${escapeHtml(text.ariaLabel)}" title="${escapeHtml(text.ariaLabel)}">`,
+    '<svg class="message-code-copy-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" aria-hidden="true">',
+    '<path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2zm-4 4a2 2 0 0 1-2-2V8m4 8h10"/>',
+    '</svg>',
+    `<span class="message-code-copy-label">${escapeHtml(text.label)}</span>`,
+    '</button>',
+  ].join('')
+}
+
 function renderMessageBlockAsHtml(block: MessageBlock): string {
   if (block.kind === 'paragraph') {
     return `<p class="message-text">${renderInlineSegmentsAsHtml(block.value)}</p>`
@@ -3759,10 +3836,8 @@ function renderMessageBlockAsHtml(block: MessageBlock): string {
     return `<div class="message-table-wrap"><table class="message-table"><thead><tr>${headerCells}</tr></thead>${body}</table></div>`
   }
   if (block.kind === 'codeBlock') {
-    const language = block.language
-      ? `<div class="message-code-language">${escapeHtml(block.language)}</div>`
-      : ''
-    return `<div class="message-code-block">${language}<pre class="message-code-pre"><code class="hljs">${renderCachedHighlightedCodeAsHtml(block.language, block.value)}</code></pre></div>`
+    const language = `<span class="message-code-language-label">${escapeHtml(block.language)}</span>`
+    return `<div class="message-code-block"><div class="message-code-language">${language}${renderCodeBlockCopyButtonAsHtml()}</div><pre class="message-code-pre"><code class="hljs">${renderCachedHighlightedCodeAsHtml(block.language, block.value)}</code></pre></div>`
   }
   if (block.kind === 'thematicBreak') {
     return '<hr class="message-divider">'
@@ -3771,9 +3846,9 @@ function renderMessageBlockAsHtml(block: MessageBlock): string {
 }
 
 function renderMarkdownBlocksAsHtml(text: string): string {
-  const cacheKey = `${props.cwd}\u0000${highlightCacheVersion.value}\u0000${text}`
+  const cacheKey = `${props.cwd}\u0000${highlightCacheVersion.value}\u0000${uiLanguage.value}\u0000${text}`
   const cached = markdownHtmlCache.get(cacheKey)
-  if (cached && cached.text === text && cached.cwd === props.cwd && cached.highlightVersion === highlightCacheVersion.value) {
+  if (cached && cached.text === text && cached.cwd === props.cwd && cached.highlightVersion === highlightCacheVersion.value && cached.uiLanguage === uiLanguage.value) {
     markdownHtmlCache.delete(cacheKey)
     markdownHtmlCache.set(cacheKey, cached)
     return cached.html
@@ -3788,6 +3863,7 @@ function renderMarkdownBlocksAsHtml(text: string): string {
       text,
       cwd: props.cwd,
       highlightVersion: highlightCacheVersion.value,
+      uiLanguage: uiLanguage.value,
       html,
     },
     MARKDOWN_HTML_CACHE_LIMIT,
@@ -4549,6 +4625,8 @@ onBeforeUnmount(() => {
     clearTimeout(copiedMessageResetTimer)
     copiedMessageResetTimer = null
   }
+  for (const timer of codeCopyResetTimers.values()) clearTimeout(timer)
+  codeCopyResetTimers.clear()
   window.removeEventListener('pointerdown', onWindowPointerDownForFileLinkContextMenu)
   window.removeEventListener('blur', onWindowBlurForFileLinkContextMenu)
   window.removeEventListener('keydown', onWindowKeydownForFileLinkContextMenu)
@@ -4974,7 +5052,27 @@ onBeforeUnmount(() => {
 }
 
 .plan-card-markdown :deep(.message-code-language) {
-  @apply border-b border-slate-800 bg-slate-900/90 px-3 py-2 text-[11px] font-medium uppercase tracking-[0.08em] text-slate-400;
+  @apply flex items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2 text-[11px] font-medium uppercase tracking-[0.08em] text-slate-400;
+}
+
+.plan-card-markdown :deep(.message-code-language-label) {
+  @apply min-w-0 flex-1 truncate;
+}
+
+.plan-card-markdown :deep(.message-code-copy-button) {
+  @apply inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 bg-slate-900/80 px-2 py-1 font-sans text-[11px] font-medium normal-case leading-none tracking-normal text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-sky-400/60;
+}
+
+.plan-card-markdown :deep(.message-code-copy-button[data-copied='true']) {
+  @apply border-emerald-500/50 bg-emerald-500/15 text-emerald-300;
+}
+
+.plan-card-markdown :deep(.message-code-copy-icon) {
+  @apply h-3.5 w-3.5 shrink-0;
+}
+
+.plan-card-markdown :deep(.message-code-copy-label) {
+  @apply leading-none;
 }
 
 .plan-card-markdown :deep(.message-code-pre) {
@@ -5165,7 +5263,27 @@ onBeforeUnmount(() => {
 }
 
 .message-code-language {
-  @apply border-b border-slate-800 px-3 py-2 text-[11px] font-mono uppercase tracking-[0.08em] text-slate-400;
+  @apply flex items-center justify-between gap-2 border-b border-slate-800 px-3 py-2 text-[11px] font-mono uppercase tracking-[0.08em] text-slate-400;
+}
+
+.message-code-language-label {
+  @apply min-w-0 flex-1 truncate;
+}
+
+.message-code-copy-button {
+  @apply inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 bg-slate-900/80 px-2 py-1 font-sans text-[11px] font-medium normal-case leading-none tracking-normal text-slate-300 transition hover:border-slate-500 hover:bg-slate-800 hover:text-white focus:outline-none focus:ring-2 focus:ring-sky-400/60;
+}
+
+.message-code-copy-button[data-copied='true'] {
+  @apply border-emerald-500/50 bg-emerald-500/15 text-emerald-300;
+}
+
+.message-code-copy-icon {
+  @apply h-3.5 w-3.5 shrink-0;
+}
+
+.message-code-copy-label {
+  @apply leading-none;
 }
 
 .message-code-pre {
